@@ -1,0 +1,32 @@
+# docker-compose.yml
+version: '3.8'
+
+services:
+  texas-aon-monitor:
+    build: .
+    container_name: texas-aon-monitor
+    restart: unless-stopped
+    volumes:
+      # ✅ PERSISTENT DATA: Mount host ./data to container /app/data
+      - ./data:/app/data
+      # Optional: Mount .env for configuration
+      - ./.env:/app/.env:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+    # Run in background (daemon mode)
+    command: ["python", "src/monitor.py", "--scheduler", "--predictor", "fast"]
+
+  streamlit-dashboard:
+    build: .
+    container_name: texas-aon-streamlit
+    restart: unless-stopped
+    ports:
+      - "8501:8501"
+    volumes:
+      # ✅ SHARE SAME DATA VOLUME
+      - ./data:/app/data
+      - ./.env:/app/.env:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+    # Run Streamlit dashboard
+    command: ["streamlit", "run", "dashboard/streamlit_app.py", "--server.port=8501", "--server.address=0.0.0.0"]
