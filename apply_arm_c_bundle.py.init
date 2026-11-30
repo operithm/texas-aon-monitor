@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Arm C bundle. Run: python apply_arm_c_bundle.py.init [--dry-run]"""
+import argparse, shutil, time
+from pathlib import Path
+
+CORE = r'''# src/analysis/arm_c.py
+"""Arm C: ball-set-only, official-draw temporal arrival learning."""
+import os
+import sqlite3
+import logging
+from math import comb, log, exp, sqrt
+from pathlib import Path
+
+import numpy as np
+
+from src.analysis.bucket_transition_learner import (
+    BucketTransitionLearner, N_BALLS, N_DRAW, N_BUCKETS, PRIZE,
+    cap_redistribute, expected_prize, largest_remainder, combo_positions,
+    pool_enumeration_stats,
+)
+
+logger = logging.getLogger(__name__)
+
+GMAX = 12
+WMAX = 480
+EPS = 1e-6
+TOTAL_DRAWS = comb(24, 12)
+BINOM = [[comb(n, k) if k <= n else 0 for k in range(13)] for n in range(25)]
+
+
+def mask_to_idx(mask):
+    return np.flatnonzero(np.asarray(mask, dtype=int)).tolist()
+
+
+def idx_to_mask(idx):
+    m = np.zeros(N_BALLS, dtype=np.int8)
+    m[list(idx)] = 1
+    return m
+
+
+def draw_rank(idx):
+    cs = sorted(idx)
+    return sum(BINOM[c][i + 1] for i, c in enumerate(cs))
+
+
+def logit(p):
+    p = np.clip(p, EPS, 1 - EPS)
+    return np.log(p) - np.log(1 - p)
+
+
+def normalize_sum(scores, target=N_DRAW):
+    """Find offset t with sum(sigmoid(scores + t)) = target."""
+    lo, hi = -40.0, 40.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        s = 1.0 / (1.0 + np.exp(-(scores + mid)))
+        if s.sum() > target:
+            hi = mid
+        else:
+            lo = mid
+    t = (lo + hi) / 2
+    return 1.0 / (1.0 + np.exp(-(scores + t)))
+
+
+# ---------------- universe ----------------
+class DrawUniverse:
+    """Exact membership bitmap + repeat counts over combinatorial rank."""
+
+    def __init__(self, directory):
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.counts = np.zeros(TOTAL_DRAWS, dtype=np.uint16)
+        self.n_draws = 0
+        self._load()
+
+    def _load(self):
+        f = self.dir / "counts.npy"
+        if f.exists():
+            self.counts = np.load(f)
+            self.n_draws = int(self.counts.sum())
+
+    def add(self, idx):
+        r = draw_rank(idx)
+        if self.counts[r] < 65535:
+            self.counts[r] += 1
+        self.n_draws += 1
+
+    def contains(self, idx):
+        return self.counts[draw_rank(idx)] > 0
+
+    def save(self):
+        np.save(self.dir / "counts.npy", self.counts)
+
+    def report(self):
+        c = self.counts.astype(np.int64)
+        distinct = int((c > 0).sum())
+        pairs = int((c * (c - 1) // 2).sum())
+        n = int(c.sum())
+        exp_pairs = n * (n - 1) / 2.0 / TOTAL_DRAWS
+        z = (pairs - exp_pairs) / sqrt(exp_pairs) if exp_pairs > 0 else 0.0
+        return {"n_draws": n, "distinct": distinct,
+                "coverage": distinct / TOTAL_DRAWS,
+                "repeat_pairs": pairs, "expected_pairs": exp_pairs, "z": z}
+
+
+# ---------------- ledger ----------------
+class Ledger:
+    """Append-only source of truth. State is a derived, rebuildable cache."""
+
+    def __init__(self, path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(path))
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS sessions(
+            idx INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_key TEXT UNIQUE, draw_date TEXT, period TEXT,
+            ball_set TEXT, machine TEXT, v4 TEXT,
+            official BLOB, pretests BLOB)""")
+        self.conn.commit()
+
+    def keys(self):
+        return {r[0] for r in self.conn.execute("SELECT session_key FROM sessions")}
+
+    def count(self):
+        return int(self.conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
+
+    def rows(self):
+        return self.conn.execute(
+            "SELECT session_key, ball_set, v4, official, pretests FROM sessions ORDER BY idx")
+
+    def append(self, rows):
+        self.conn.executemany(
+            "INSERT OR IGNORE INTO sessions(session_key,draw_date,period,ball_set,"
+            "machine,v4,official,pretests) VALUES(?,?,?,?,?,?,?,?)", rows)
+
+    def commit(self):
+        self.conn.commit()
+
+
+# ---------------- temporal state ----------------
+def new_set_state():
+    return {"n": 0,
+            "k": np.zeros(N_BALLS, dtype=np.int64),
+            "markov": np.zeros((N_BALLS, 2, 2), dtype=np.int64),
+            "gap_trials": np.zeros((N_BALLS, GMAX + 1), dtype=np.int64),
+            "gap_hits": np.zeros((N_BALLS, GMAX + 1), dtype=np.int64),
+            "last_y": np.zeros(N_BALLS, dtype=np.int64),
+            "absence": np.zeros(N_BALLS, dtype=np.int64),
+            "ring": []}
+
+
+def update_temporal(st, y, mask=None):
+    y = np.asarray(y, dtype=np.int64)
+    b = np.arange(N_BALLS)
+    if st["n"] > 0:
+        np.add.at(st["markov"], (b, st["last_y"], y), 1)
+    g = np.minimum(st["absence"], GMAX)
+    st["gap_trials"][b, g] += 1
+    st["gap_hits"][b, g] += y
+    st["absence"] = np.where(y == 1, 0, st["absence"] + 1)
+    st["k"] += y
+    st["last_y"] = y
+    st["n"] += 1
+    if mask is not None:
+        st["ring"].append(int(mask))
+        if len(st["ring"]) > WMAX:
+            del st["ring"][0]
+
+
+def temporal_scores(st, gl, alpha_set=60.0, alpha_glob=200.0, alpha_gap=25.0,
+                    w_rate=0.0, w_markov=0.5, w_gap=0.5):
+    """Blend rate / Markov / gap-hazard in logit space, shrunk toward pooled prior."""
+    b = np.arange(N_BALLS)
+    # global priors shrunk toward iid 0.5
+    g_rate = (gl["k"] + alpha_glob * 0.5) / (gl["n"] + alpha_glob)
+    gn1 = gl["markov"][:, 1, :].sum(axis=1)
+    gn0 = gl["markov"][:, 0, :].sum(axis=1)
+    g11 = (gl["markov"][:, 1, 1] + alpha_glob * 0.5) / (gn1 + alpha_glob)
+    g01 = (gl["markov"][:, 0, 1] + alpha_glob * 0.5) / (gn0 + alpha_glob)
+    gt = gl["gap_trials"].sum(axis=0)
+    gh = gl["gap_hits"].sum(axis=0)
+    g_haz = (gh + alpha_glob * 0.5) / (gt + alpha_glob)
+
+    # set-level shrunk toward global
+    n = st["n"]
+    p_rate = (st["k"] + alpha_set * g_rate) / (n + alpha_set)
+    n1 = st["markov"][:, 1, :].sum(axis=1)
+    n0 = st["markov"][:, 0, :].sum(axis=1)
+    p11 = (st["markov"][:, 1, 1] + alpha_set * g11) / (n1 + alpha_set)
+    p01 = (st["markov"][:, 0, 1] + alpha_set * g01) / (n0 + alpha_set)
+    p_markov = np.where(st["last_y"] == 1, p11, p01)
+    g = np.minimum(st["absence"], GMAX)
+    p_gap = (st["gap_hits"][b, g] + alpha_gap * g_haz[g]) / (st["gap_trials"][b, g] + alpha_gap)
+
+    return w_rate * logit(p_rate) + w_markov * logit(p_markov) + w_gap * logit(p_gap)
+
+
+# ---------------- learner ----------------
+class ArmCLearner(BucketTransitionLearner):
+    """Layer 1 inherited; Layer 2 temporal per ball set; Layer 3 stratified."""
+
+    def __init__(self, save_path, universe_dir, K=18, n_quota=2, support=0.80,
+                 smoothing_alpha=1000.0, topN_rescore=400, max_overlap=8,
+                 alpha_set=60.0, alpha_glob=200.0, alpha_gap=25.0,
+                 w_rate=0.0, w_markov=0.5, w_gap=0.5):
+        self.alpha_set = alpha_set
+        self.alpha_glob = alpha_glob
+        self.alpha_gap = alpha_gap
+        self.w = (w_rate, w_markov, w_gap)
+        self.universe = DrawUniverse(universe_dir)
+        self.diversity_fallbacks = 0
+        super().__init__(save_path=save_path, K=K, n_quota=n_quota, support=support,
+                         smoothing_alpha=smoothing_alpha, enumeration_mode="A3",
+                         topN_rescore=topN_rescore, max_overlap=max_overlap)
+
+    def _empty_state(self):
+        st = super()._empty_state()
+        st.update({"arm_c": 1, "sets": {}, "temporal_global": new_set_state(),
+                   "ledger_rows": 0,
+                   "preq": {"n": 0, "ll_m": 0.0, "ll_0": 0.0, "br_m": 0.0, "br_0": 0.0},
+                   "preq_set": {}})
+        return st
+
+    def _load_state(self):
+        st = super()._load_state()
+        if "arm_c" not in st:
+            fresh = self._empty_state()
+            for kk in ("sets", "temporal_global", "ledger_rows", "preq", "preq_set"):
+                st[kk] = fresh[kk]
+            st["arm_c"] = 1
+        return st
+
+    # --- rebuild / replay ---
+    def replay(self, ledger):
+        self.state = self._empty_state()
+        self.universe = DrawUniverse(self.universe.dir)
+        for key, bs, v4, off, pre in ledger.rows():
+            y = np.frombuffer(off, dtype=np.int8).astype(np.int64)
+            pres = np.frombuffer(pre, dtype=np.int8).reshape(4, N_BALLS).astype(np.int64)
+            self._ingest(pres, y, bs)
+        self.state["ledger_rows"] = ledger.count()
+        logger.info("replayed %d ledger rows", self.state["ledger_rows"])
+
+    def sync(self, ledger):
+        if self.state.get("ledger_rows", 0) != ledger.count():
+            self.replay(ledger)
+
+    def _ingest(self, pres, y, bs):
+        pre = np.clip(pres.sum(axis=0), 0, 4)
+        buckets, x = self._buckets_from(pre)
+        xt = tuple(x)
+        m_real = tuple(int(sum(y[b] for b in buckets[i])) for i in range(N_BUCKETS))
+        tc = self.state["transition_counts"].setdefault(xt, {})
+        tc[m_real] = tc.get(m_real, 0) + 1
+        self.state["key_totals"][xt] = self.state["key_totals"].get(xt, 0) + 1
+        st = self.state["sets"].setdefault(bs, new_set_state())
+        update_temporal(st, y)
+        update_temporal(self.state["temporal_global"], y)
+        for p in pres:
+            self.universe.add(mask_to_idx(p))
+        self.universe.add(mask_to_idx(y))
+        self.state["sessions_seen"] += 1
+
+    # --- prediction ---
+    def predict(self, pre_test_counts, ball_set, n_predictions=20):
+        pre = np.clip(np.asarray(pre_test_counts, dtype=int), 0, 4)
+        buckets, x = self._buckets_from(pre)
+        st = self.state["sets"].get(ball_set, new_set_state())
+        scores = temporal_scores(st, self.state["temporal_global"],
+                                 self.alpha_set, self.alpha_glob, self.alpha_gap, *self.w)
+        p_marg = normalize_sum(scores, N_DRAW)
+
+        sup, key_total = self.support_set(x)
+        work = sup[:self.n_quota]
+        tot = sum(pr for _, pr in work) or 1.0
+        work = [(m, pr / tot) for m, pr in work]
+        n_in, n_miss = n_predictions // 2, n_predictions - n_predictions // 2
+        a_in = largest_remainder([pr for _, pr in work], n_in)
+        a_ms = largest_remainder([pr for _, pr in work], n_miss)
+
+        in_t, ms_t = [], []
+        for (m, _), ki, km in zip(work, a_in, a_ms):
+            p = self.quota_probs(x, m, scores, buckets)
+            in_t += self.build_tickets(p, x, m, buckets, ki, "IN")
+            ms_t += self.build_tickets(p, x, m, buckets, km, "MISS")
+        self.last_diagnostics = {"v4_key": tuple(x), "key_total": key_total,
+                                 "support_size": len(sup), "set_n": st["n"],
+                                 "primary_m": work[0][0] if work else None}
+        self._last_p_marg = p_marg
+        return [sorted(t) for t in in_t] + [sorted(t) for t in ms_t], p_marg
+
+    def score_prequential(self, p_marg, y, ball_set):
+        p = np.clip(p_marg, EPS, 1 - EPS)
+        y = np.asarray(y, dtype=float)
+        ll_m = -float(np.sum(y * np.log(p) + (1 - y) * np.log(1 - p)))
+        ll_0 = N_BALLS * log(2.0)
+        br_m = float(np.sum((p - y) ** 2))
+        br_0 = N_BALLS * 0.25
+        for d in (self.state["preq"],
+                  self.state["preq_set"].setdefault(ball_set,
+                      {"n": 0, "ll_m": 0.0, "ll_0": 0.0, "br_m": 0.0, "br_0": 0.0})):
+            d["n"] += 1; d["ll_m"] += ll_m; d["ll_0"] += ll_0
+            d["br_m"] += br_m; d["br_0"] += br_0
+
+    def observe(self, pres, y, ball_set):
+        self._ingest(np.asarray(pres, dtype=np.int64), np.asarray(y, dtype=np.int64), ball_set)
+
+    # --- diversity-first lazy rescoring ---
+    def _score_and_select(self, tickets, balls, rank_p, p, k):
+        lg = logit(rank_p)
+        if balls is not None:
+            n = balls.shape[0]
+            if n == 0:
+                return []
+            C = np.zeros((n, N_BALLS), dtype=np.int8)
+            C[np.arange(n)[:, None], balls] = 1
+            order = np.argsort(-(C @ lg))
+            get = lambda i: tuple(sorted(balls[i].tolist()))
+        else:
+            if not tickets:
+                return []
+            arr = np.zeros((len(tickets), N_BALLS), dtype=np.int8)
+            for r, t in enumerate(tickets):
+                arr[r, list(t)] = 1
+            order = np.argsort(-(arr @ lg))
+            get = lambda i: tickets[i]
+
+        pool, sets = [], []
+        budget = max(4 * k, self.topN // 4)
+        for i in order[:min(len(order), 4000)]:
+            t = get(i); st = set(t)
+            if all(len(st & s) <= self.max_overlap for s in sets):
+                pool.append(t); sets.append(st)
+                if len(pool) >= budget:
+                    break
+        if not pool:
+            return []
+        if len(pool) < k:
+            self.diversity_fallbacks += 1
+            for i in order[:self.topN]:
+                t = get(i)
+                if t not in pool:
+                    pool.append(t)
+                if len(pool) >= k:
+                    break
+        scored = sorted(((expected_prize(t, p), t) for t in pool), key=lambda z: -z[0])
+        return [t for _, t in scored[:k]]
+'''
+
+RUNNER = r'''# src/monitor_arm_c.py
+"""Arm C runner: ball-set-only official temporal learning."""
+import os
+import sys
+import time
+import argparse
+import logging
+from pathlib import Path
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import numpy as np
+import pandas as pd
+
+from src.monitor_arm_a import load_and_merge_all, resolve_raw_dir, session_key
+from src.data.downloader import DataDownloader
+from src.analysis.arm_c import ArmCLearner, Ledger, mask_to_idx
+from src.utils.reward_calculator import calculate_detailed_reward
+from src.utils.vector_parser import parse_binary_vector
+
+DATA_DIR = os.path.join(ROOT, "data")
+BASE_OUT = os.path.join(DATA_DIR, "processed", "arm_c")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+
+def append_csv(path, df):
+    if df.empty:
+        return
+    if os.path.exists(path):
+        df.to_csv(path, mode="a", header=False, index=False)
+    else:
+        df.to_csv(path, index=False)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--no-download", action="store_true")
+    ap.add_argument("--raw-dir", default=None)
+    ap.add_argument("--tag", default="run")
+    ap.add_argument("--K", type=int, default=18)
+    ap.add_argument("--n-quota", type=int, default=2)
+    ap.add_argument("--topN", type=int, default=400)
+    ap.add_argument("--max-overlap", type=int, default=8)
+    ap.add_argument("--alpha", type=float, default=1000.0)
+    ap.add_argument("--alpha-set", type=float, default=60.0)
+    ap.add_argument("--w-rate", type=float, default=0.0)
+    ap.add_argument("--w-markov", type=float, default=0.5)
+    ap.add_argument("--w-gap", type=float, default=0.5)
+    ap.add_argument("--checkpoint", type=int, default=500)
+    args = ap.parse_args()
+
+    raw_dir = resolve_raw_dir(args.raw_dir)
+    out = os.path.join(BASE_OUT, args.tag)
+    os.makedirs(out, exist_ok=True)
+
+    ledger = Ledger(os.path.join(out, "ledger.sqlite"))
+    learner = ArmCLearner(
+        save_path=os.path.join(out, "state.pkl"),
+        universe_dir=os.path.join(out, "universe"),
+        K=args.K, n_quota=args.n_quota, smoothing_alpha=args.alpha,
+        topN_rescore=args.topN, max_overlap=args.max_overlap,
+        alpha_set=args.alpha_set,
+        w_rate=args.w_rate, w_markov=args.w_markov, w_gap=args.w_gap)
+    learner.sync(ledger)
+
+    if not args.no_download:
+        DataDownloader(data_dir=DATA_DIR).update_datasets()
+
+    merged = load_and_merge_all(raw_dir)
+    if merged.empty:
+        logging.info("no sessions")
+        return
+    merged["session_key"] = [
+        session_key(r["Draw Date"], r["Period"], r["Drawing Machine"], r["Ball Set"])
+        for _, r in merged.iterrows()]
+    done = ledger.keys()
+    new = merged[~merged["session_key"].isin(done)].copy()
+    logging.info("Arm C: K=%d overlap=%d alpha=%.0f w=(%.2f,%.2f,%.2f) out=%s",
+                 args.K, args.max_overlap, args.alpha,
+                 args.w_rate, args.w_markov, args.w_gap, out)
+    logging.info("ledger=%d  new=%d", len(done), len(new))
+    if new.empty:
+        return
+
+    pred_path = os.path.join(out, "predictions.csv")
+    preds, diags, lrows = [], [], []
+    t0 = time.time()
+    total = len(new)
+
+    def flush():
+        if lrows:
+            ledger.append(lrows); ledger.commit(); lrows.clear()
+        append_csv(pred_path, pd.DataFrame(preds)); preds.clear()
+        append_csv(os.path.join(out, "diagnostics.csv"), pd.DataFrame(diags)); diags.clear()
+        learner.state["ledger_rows"] = ledger.count()
+        learner._save_state()
+        learner.universe.save()
+
+    for idx, (_, row) in enumerate(new.iterrows(), 1):
+        pres = np.stack([parse_binary_vector(row.get(f"pretest_{i}")) for i in range(1, 5)])
+        pre = np.clip(pres.sum(axis=0), 0, 4).astype(int)
+        y = parse_binary_vector(row["binary"]).astype(int)
+        bs = str(row["Ball Set"])
+
+        combos, p_marg = learner.predict(pre, bs, n_predictions=20)
+        tickets = [" ".join(str(b + 1) for b in c) for c in combos]
+        reward = calculate_detailed_reward(tickets, row["Winning Numbers"], n_in=10)
+        learner.score_prequential(p_marg, y, bs)
+
+        d = learner.diagnose(pre, y)
+        rec = {"draw_date": row["Draw Date"], "period": row["Period"],
+               "ball_set": bs, "machine": str(row["Drawing Machine"]),
+               "session_key": row["session_key"], "true_draw": row["Winning Numbers"],
+               "total_prize": reward["total_prize"], "net_gain": reward["net_gain"],
+               "best_match": reward["best_match"]}
+        for i in range(20):
+            rb = reward["reward_breakdown"][i]
+            rec[f"ticket_{i+1}"] = tickets[i]
+            rec[f"ticket_{i+1}_matches"] = rb["matches"]
+            rec[f"ticket_{i+1}_prize"] = rb["prize"]
+        preds.append(rec)
+        diags.append({"draw_date": row["Draw Date"], "period": row["Period"],
+                      "ball_set": bs, "set_n": learner.last_diagnostics["set_n"],
+                      "v4_key": str(learner.last_diagnostics["v4_key"]),
+                      "support_size": d["support_size"],
+                      "realized_m_rank": d["realized_m_rank"],
+                      "realized_m_in_support": d["realized_m_in_support"],
+                      "in_pool_c": d["in_pool_c"], "miss_pool_c": d["miss_pool_c"]})
+        lrows.append((row["session_key"], str(row["Draw Date"]), row["Period"], bs,
+                      str(row["Drawing Machine"]), str(tuple(int(v) for v in
+                          [len([b for b in range(24) if pre[b] == i]) for i in range(5)])),
+                      y.astype(np.int8).tobytes(), pres.astype(np.int8).tobytes()))
+        learner.observe(pres, y, bs)
+
+        if idx % args.checkpoint == 0:
+            flush()
+            el = time.time() - t0
+            logging.info("progress %d/%d  %.1f sess/s  ETA %.1f min  [checkpoint]",
+                         idx, total, idx / el, (total - idx) / (idx / el) / 60)
+
+    flush()
+    pq = learner.state["preq"]
+    if pq["n"]:
+        logging.info("prequential logloss/ball: model %.5f  null %.5f  delta %+.5f",
+                     pq["ll_m"] / (pq["n"] * 24), pq["ll_0"] / (pq["n"] * 24),
+                     (pq["ll_m"] - pq["ll_0"]) / (pq["n"] * 24))
+    logging.info("universe: %s", learner.universe.report())
+    logging.info("diversity fallbacks: %d", learner.diversity_fallbacks)
+    logging.info("done: %d sessions", total)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+WINDOW = r'''# window_structure_test.py
+"""H1/H2: does a window length exist with stable, non-null incidence structure?"""
+import sys
+from pathlib import Path
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from src.monitor_arm_a import load_and_merge_all, resolve_raw_dir, PERIOD_RANK
+
+W_GRID = [20, 40, 60, 120, 240, 480]
+R = 200
+MIN_LEN = 120
+
+
+def sequences():
+    df = load_and_merge_all(resolve_raw_dir())
+    df["_r"] = df["Period"].str.lower().map(PERIOD_RANK)
+    df = df.sort_values(["Draw Date", "_r"])
+    seqs = {}
+    for bs, g in df.groupby("Ball Set"):
+        if bs in ("Unknown", "0"):
+            continue
+        arr = np.stack(g["binary"].to_numpy()).astype(float)
+        if len(arr) >= MIN_LEN:
+            seqs[bs] = arr
+    return seqs
+
+
+def stats(arr, W):
+    nb = len(arr) // W
+    if nb < 3:
+        return None, None
+    f = arr[:nb * W].reshape(nb, W, 24).mean(axis=1)
+    disp = float(np.mean(np.mean((f - 0.5) ** 2, axis=1) * W))
+    fc = f - f.mean(axis=1, keepdims=True)
+    cs = []
+    for i in range(nb - 1):
+        a, b = fc[i], fc[i + 1]
+        den = np.linalg.norm(a) * np.linalg.norm(b)
+        if den > 0:
+            cs.append(float(a @ b / den))
+    return disp, (float(np.mean(cs)) if cs else None)
+
+
+def sim(n, rng):
+    order = rng.random((n, 24)).argsort(axis=1)
+    a = np.zeros((n, 24))
+    a[np.arange(n)[:, None], order[:, :12]] = 1.0
+    return a
+
+
+def scan(seqs, rng=None):
+    D, C = {}, {}
+    for W in W_GRID:
+        ds, cs = [], []
+        for arr in seqs.values():
+            a = arr if rng is None else sim(len(arr), rng)
+            d, c = stats(a, W)
+            if d is not None:
+                ds.append(d)
+            if c is not None:
+                cs.append(c)
+        D[W] = float(np.mean(ds)) if ds else np.nan
+        C[W] = float(np.mean(cs)) if cs else np.nan
+    return D, C
+
+
+def main():
+    seqs = sequences()
+    print(f"ball sets: {len(seqs)}  lengths: {sorted(len(a) for a in seqs.values())}")
+    oD, oC = scan(seqs)
+    nd, nc = [], []
+    for r in range(R):
+        d, c = scan(seqs, np.random.default_rng(1000 + r))
+        nd.append([d[W] for W in W_GRID]); nc.append([c[W] for W in W_GRID])
+    nd, nc = np.array(nd), np.array(nc)
+
+    for name, obs, null in (("D*W (rising => persistent bias)", oD, nd),
+                            ("between-window corr (>0 => persistence)", oC, nc)):
+        mu, sd = np.nanmean(null, 0), np.nanstd(null, 0)
+        print(f"\n--- {name} ---")
+        print(f"{'W':>5} {'obs':>9} {'null':>9} {'sd':>8} {'z':>7}")
+        zs = []
+        for i, W in enumerate(W_GRID):
+            z = (obs[W] - mu[i]) / sd[i] if sd[i] > 0 else 0.0
+            zs.append(z)
+            print(f"{W:>5} {obs[W]:>9.4f} {mu[i]:>9.4f} {sd[i]:>8.4f} {z:>+7.2f}")
+        nz = np.nanmax((null - mu) / np.where(sd > 0, sd, 1), axis=1)
+        p = (1 + (nz >= max(zs)).sum()) / (R + 1)
+        print(f"max-z {max(zs):+.2f}   global p = {p:.4f}   "
+              f"{'APPROVE' if p < 0.05 else 'DISAPPROVE'}")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+REPORT = r'''# report_arm_c.py
+"""Arm C reporting: prequential skill, reward, per-set power, repeat rate."""
+import sys
+import pickle
+import argparse
+from pathlib import Path
+from math import comb
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+BASE = ROOT / "data" / "processed" / "arm_c"
+C24 = comb(24, 12)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tag", default="run")
+    ap.add_argument("--K", type=int, default=18)
+    args = ap.parse_args()
+    d = BASE / args.tag
+    pred = pd.read_csv(d / "predictions.csv", low_memory=False)
+    diag = pd.read_csv(d / "diagnostics.csv", low_memory=False)
+    st = pickle.load(open(d / "state.pkl", "rb"))
+    n = len(pred)
+    cost = 40.0 * n
+    prize = pred["total_prize"].sum()
+    se = pred["net_gain"].std(ddof=1) / np.sqrt(n)
+    print(f"\n=== Arm C [{args.tag}]  n={n} ===")
+    print(f"cost ${cost:,.0f}  prize ${prize:,.0f}  net ${prize-cost:,.0f}")
+    print(f"RTP {prize/cost:.4f}   conditional null 0.4674")
+    print(f"net/session ${(prize-cost)/n:.2f}  95% CI "
+          f"[{(prize-cost)/n-1.96*se:.2f}, {(prize-cost)/n+1.96*se:.2f}]")
+
+    pq = st["preq"]
+    if pq["n"]:
+        nb = pq["n"] * 24
+        print(f"\n[PREQUENTIAL]  draws={pq['n']}")
+        print(f"  logloss/ball  model {pq['ll_m']/nb:.5f}   null {pq['ll_0']/nb:.5f}"
+              f"   delta {(pq['ll_m']-pq['ll_0'])/nb:+.5f}")
+        print(f"  Brier/ball    model {pq['br_m']/nb:.5f}   null {pq['br_0']/nb:.5f}")
+        print("  (negative delta = model beats iid null)")
+
+    print("\n[PER BALL SET]  n, logloss delta")
+    rows = []
+    for bs, v in st["preq_set"].items():
+        if v["n"] >= 50:
+            rows.append((bs, v["n"], (v["ll_m"] - v["ll_0"]) / (v["n"] * 24)))
+    for bs, nn, dl in sorted(rows, key=lambda r: r[2])[:15]:
+        print(f"  {bs:>8}  n={nn:>5}  delta {dl:+.5f}")
+
+    print(f"\n[POOL]  null perfect-pool {100*comb(args.K,12)/C24:.4f}%")
+    print(f"  in  c==12: {100*(diag['in_pool_c']==12).mean():.4f}%   mean c {diag['in_pool_c'].mean():.3f}")
+    print(f"  miss c=={args.K-12}: {100*(diag['miss_pool_c']==args.K-12).mean():.4f}%   mean c {diag['miss_pool_c'].mean():.3f}")
+    print(f"  Layer1 support coverage {100*diag['realized_m_in_support'].mean():.2f}%")
+
+    u = st.get("sets", {})
+    print(f"\n[POWER]  ball sets={len(u)}  "
+          f"max n={max((v['n'] for v in u.values()), default=0)}  "
+          f"sets>=250: {sum(1 for v in u.values() if v['n']>=250)}")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+FILES = {
+    "src/analysis/arm_c.py": CORE,
+    "src/monitor_arm_c.py": RUNNER,
+    "window_structure_test.py": WINDOW,
+    "report_arm_c.py": REPORT,
+}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=".")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    root = Path(a.root).resolve()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for rel, content in FILES.items():
+        p = root / rel
+        if p.exists() and p.read_text(encoding="utf-8") == content:
+            print(f"  = {rel}")
+            continue
+        if p.exists() and not a.dry_run:
+            shutil.copy2(p, p.with_suffix(p.suffix + f".bak-{stamp}"))
+        print(f"  + {rel}")
+        if not a.dry_run:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+    print("\nDone." if not a.dry_run else "\nDry run.")
+
+
+if __name__ == "__main__":
+    main()

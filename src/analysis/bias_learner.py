@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Tuple, Optional
 
 # Assume project root has `data/` dir
-DATA_DIR = Path(__file__).parent.parent / "data"  # Go up 2 levels: analysis/ → src/
+DATA_DIR = Path(__file__).parent.parent / "data/raw"  # Go up 2 levels: analysis/ → src/
 BIAS_STATE_PATH = DATA_DIR / "bias_state.pkl"
 
 logger = logging.getLogger(__name__)

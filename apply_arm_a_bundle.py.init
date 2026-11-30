@@ -1,0 +1,819 @@
+#!/usr/bin/env python3
+"""Consolidated Arm A bundle applier. Run: python apply_arm_a_bundle.py.init [--dry-run]"""
+import argparse
+import shutil
+import time
+from pathlib import Path
+
+LEARNER = r'''# src/analysis/bucket_transition_learner.py
+"""Arm A: exact-key bucket transition + Bradley-Terry ranking + full enumeration."""
+import pickle
+import logging
+from pathlib import Path
+from itertools import combinations, product
+from functools import lru_cache
+from math import comb, log, exp, floor
+
+import numpy as np
+
+from src.utils.vector_parser import parse_binary_vector
+
+logger = logging.getLogger(__name__)
+
+N_BALLS = 24
+N_DRAW = 12
+N_BUCKETS = 5
+PRIZE = {12: 250000, 0: 250000, 11: 500, 1: 500, 10: 50, 2: 50,
+         9: 10, 3: 10, 8: 2, 4: 2}
+LOG_C24_12 = log(comb(24, 12))
+DEFAULT_PATH = Path("data/processed/arm_a/arm_a_state.pkl")
+
+
+def enumerate_movers(x, target=N_DRAW):
+    x = list(x)
+    suffix = [0] * (N_BUCKETS + 1)
+    for i in range(N_BUCKETS - 1, -1, -1):
+        suffix[i] = suffix[i + 1] + x[i]
+    out = []
+
+    def rec(i, rem, acc):
+        if rem < 0 or rem > suffix[i]:
+            return
+        if i == N_BUCKETS:
+            if rem == 0:
+                out.append(tuple(acc))
+            return
+        lo = max(0, rem - suffix[i + 1])
+        hi = min(x[i], rem)
+        for v in range(lo, hi + 1):
+            acc.append(v)
+            rec(i + 1, rem - v, acc)
+            acc.pop()
+
+    rec(0, target, [])
+    return out
+
+
+def fallback_mover(x):
+    m = [0] * N_BUCKETS
+    rem = N_DRAW
+    for i in range(N_BUCKETS - 1, -1, -1):
+        take = min(x[i], rem)
+        m[i] = take
+        rem -= take
+        if rem == 0:
+            break
+    return tuple(m)
+
+
+def log_null(m, x):
+    return sum(log(comb(x[i], m[i])) for i in range(N_BUCKETS)) - LOG_C24_12
+
+
+@lru_cache(maxsize=None)
+def combo_positions(K, r=N_DRAW):
+    return np.array(list(combinations(range(K), r)), dtype=np.int16)
+
+
+def cap_redistribute(w, total):
+    w = np.asarray(w, dtype=float).copy()
+    for _ in range(N_BALLS):
+        over = w > 1.0
+        if not over.any():
+            break
+        excess = float((w[over] - 1.0).sum())
+        w[over] = 1.0
+        under = ~over
+        if not under.any():
+            break
+        base = w[under].sum()
+        if base <= 0:
+            w[under] += excess / under.sum()
+        else:
+            w[under] += excess * w[under] / base
+    return w
+
+
+def expected_prize(ticket, p):
+    inT = np.zeros(N_BALLS)
+    inT[list(ticket)] = 1.0
+    dp = np.zeros((N_DRAW + 1, N_DRAW + 1))
+    dp[0, 0] = 1.0
+    for b in range(N_BALLS):
+        pb = float(p[b])
+        new = dp * (1.0 - pb)
+        if inT[b]:
+            new[1:, 1:] += dp[:-1, :-1] * pb
+        else:
+            new[1:, :] += dp[:-1, :] * pb
+        dp = new
+    row = dp[N_DRAW]
+    Z = row.sum()
+    if Z <= 0:
+        return 0.0
+    return float(sum(PRIZE.get(m, 0) * row[m] for m in range(N_DRAW + 1)) / Z)
+
+
+def largest_remainder(probs, total):
+    if not probs:
+        return []
+    raw = [pr * total for pr in probs]
+    alloc = [int(floor(a)) for a in raw]
+    rem = total - sum(alloc)
+    order = sorted(range(len(raw)), key=lambda i: -(raw[i] - alloc[i]))
+    for i in order[:rem]:
+        alloc[i] += 1
+    return alloc
+
+
+def pool_enumeration_stats(K, c, ticket_price=2):
+    """A2: exact reward stats over all C(K,12) tickets, given coverage c."""
+    n_tickets = comb(K, N_DRAW)
+    m_min = max(0, N_DRAW - (K - c))
+    m_max = min(c, N_DRAW)
+    hist, total = {}, 0
+    for m in range(m_min, m_max + 1):
+        cnt = comb(c, m) * comb(K - c, N_DRAW - m)
+        if cnt:
+            hist[m] = cnt
+            total += cnt * PRIZE.get(m, 0)
+    cost = n_tickets * ticket_price
+    return {"K": K, "c": c, "n_tickets": n_tickets, "total_prize": total,
+            "avg_prize": total / n_tickets if n_tickets else 0.0,
+            "oracle_prize": max(PRIZE.get(m_min, 0), PRIZE.get(m_max, 0)),
+            "cost": cost, "net": total - cost,
+            "rtp": total / cost if cost else 0.0, "match_hist": hist}
+
+
+def a1_enumeration_stats(shortlists, quota, drawn_set, ticket_price=2):
+    """A1: exact reward stats over all prod_i C(s_i,q_i) quota-respecting tickets."""
+    poly = [0] * (N_DRAW + 1)
+    poly[0] = 1
+    n_tickets = 1
+    M_min = 0
+    M_max = 0
+    coverage = []
+    for i in range(N_BUCKETS):
+        s = len(shortlists[i])
+        q = int(quota[i])
+        c = len(drawn_set & set(shortlists[i]))
+        coverage.append(c)
+        n_tickets *= comb(s, q)
+        lo = max(0, q - (s - c))
+        hi = min(c, q)
+        M_min += lo
+        M_max += hi
+        bucket = [0] * (N_DRAW + 1)
+        for k in range(lo, hi + 1):
+            bucket[k] = comb(c, k) * comb(s - c, q - k)
+        new = [0] * (N_DRAW + 1)
+        for a in range(N_DRAW + 1):
+            if poly[a]:
+                for b in range(N_DRAW + 1 - a):
+                    if bucket[b]:
+                        new[a + b] += poly[a] * bucket[b]
+        poly = new
+    total = sum(poly[M] * PRIZE.get(M, 0) for M in range(N_DRAW + 1))
+    cost = n_tickets * ticket_price
+    return {"n_tickets": n_tickets, "total_prize": total,
+            "avg_prize": total / n_tickets if n_tickets else 0.0,
+            "oracle_prize": max(PRIZE.get(M_min, 0), PRIZE.get(M_max, 0)),
+            "cost": cost, "net": total - cost,
+            "rtp": total / cost if cost else 0.0,
+            "match_hist": {M: poly[M] for M in range(N_DRAW + 1) if poly[M]},
+            "coverage_per_bucket": coverage}
+
+
+class BucketTransitionLearner:
+    def __init__(self, save_path=None, K=19, n_quota=3, support=0.80,
+                 smoothing_alpha=20.0, ridge=1.0, enumeration_mode="A2",
+                 topN_rescore=300, max_overlap=10):
+        self.save_path = Path(save_path) if save_path else DEFAULT_PATH
+        self.K = max(N_DRAW, min(N_BALLS, int(K)))
+        self.n_quota = max(1, int(n_quota))
+        self.support = float(support)
+        self.alpha = float(smoothing_alpha)
+        self.ridge = float(ridge)
+        self.mode = enumeration_mode
+        self.topN = int(topN_rescore)
+        self.max_overlap = int(max_overlap)
+        self.state = self._load_state()
+        self._bt_cache = None
+        self._bt_at = -1
+        self.last_diagnostics = {}
+        self.skipped_sessions = 0
+
+    def _empty_state(self):
+        return {"version": 1, "transition_counts": {}, "key_totals": {},
+                "pair_wins": np.zeros((N_BALLS, N_BALLS), dtype=np.int64),
+                "combo_sessions": {}, "sessions_seen": 0}
+
+    def _load_state(self):
+        if self.save_path.exists():
+            try:
+                with open(self.save_path, "rb") as f:
+                    st = pickle.load(f)
+                if "pair_wins" not in st:
+                    st["pair_wins"] = np.zeros((N_BALLS, N_BALLS), dtype=np.int64)
+                return st
+            except Exception as e:
+                logger.error("Arm A load failed: %s - starting fresh", e)
+        return self._empty_state()
+
+    def _save_state(self):
+        try:
+            self.save_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.save_path, "wb") as f:
+                pickle.dump(self.state, f)
+        except Exception as e:
+            logger.error("Arm A save failed: %s", e)
+
+    def layer1_distribution(self, x):
+        key = tuple(int(v) for v in x)
+        movers = enumerate_movers(key)
+        counts = self.state["transition_counts"].get(key, {})
+        total = self.state["key_totals"].get(key, 0)
+        probs = np.array([(counts.get(m, 0) + self.alpha * exp(log_null(m, key)))
+                          / (total + self.alpha) for m in movers])
+        s = probs.sum()
+        if s > 0:
+            probs = probs / s
+        return movers, probs, np.argsort(-probs), total
+
+    def support_set(self, x):
+        movers, probs, order, total = self.layer1_distribution(x)
+        sup, cum = [], 0.0
+        for idx in order:
+            sup.append((movers[idx], float(probs[idx])))
+            cum += probs[idx]
+            if cum >= self.support:
+                break
+        if not sup:
+            sup = [(fallback_mover(x), 1.0)]
+        return sup, total
+
+    def fit_bt(self):
+        if self._bt_cache is not None and self._bt_at == self.state["sessions_seen"]:
+            return self._bt_cache
+        W = self.state["pair_wins"].astype(float)
+        s0 = self._bt_cache if self._bt_cache is not None else np.zeros(N_BALLS)
+        try:
+            from scipy.optimize import minimize
+            from scipy.special import expit
+            tot = W + W.T
+
+            def negll(s):
+                diff = s[:, None] - s[None, :]
+                P = expit(diff)
+                val = np.sum(W * (-np.logaddexp(0, -diff))) - self.ridge * np.sum(s * s)
+                grad = W.sum(axis=1) - (tot * P).sum(axis=1) - 2 * self.ridge * s
+                return -val, -grad
+
+            res = minimize(negll, s0, jac=True, method="L-BFGS-B",
+                           options={"maxiter": 100, "ftol": 1e-8})
+            s = res.x
+        except Exception as e:
+            logger.warning("BT fit fallback (%s)", e)
+            s = np.log((W.sum(axis=1) + 1.0) / (W.sum(axis=0) + 1.0))
+        s = s - s.mean()
+        self._bt_cache = s
+        self._bt_at = self.state["sessions_seen"]
+        return s
+
+    def quota_probs(self, x, m, scores, buckets):
+        p = np.zeros(N_BALLS)
+        for i in range(N_BUCKETS):
+            members = buckets[i]
+            if not members or m[i] <= 0:
+                continue
+            if m[i] >= x[i]:
+                p[members] = 1.0
+                continue
+            sv = scores[members]
+            w = np.exp(sv - sv.max())
+            p[members] = cap_redistribute(m[i] * w / w.sum(), m[i])
+        return p
+
+    def _a1_shortlists(self, x, quota, rank_p, buckets):
+        need = list(quota)
+        extra = max(0, self.K - sum(need))
+        caps = [x[i] - quota[i] for i in range(N_BUCKETS)]
+        order = np.argsort(-np.array(caps))
+        j = 0
+        while extra > 0 and j < 200:
+            b = order[j % N_BUCKETS]
+            if need[b] < x[b]:
+                need[b] += 1
+                extra -= 1
+            j += 1
+        return [sorted(buckets[b], key=lambda ball: -rank_p[ball])[:need[b]]
+                for b in range(N_BUCKETS)]
+
+    def _candidates(self, p, x, m, buckets, side):
+        rank_p = p if side == "IN" else (1.0 - p)
+        quota = list(m) if side == "IN" else [x[i] - m[i] for i in range(N_BUCKETS)]
+        if self.mode == "A1":
+            sl = self._a1_shortlists(x, quota, rank_p, buckets)
+            per_bucket = [list(combinations(sl[i], quota[i])) for i in range(N_BUCKETS)]
+            tickets = [tuple(sorted(sum(cb, ()))) for cb in product(*per_bucket)]
+            tickets = [t for t in tickets if len(t) == N_DRAW]
+            return tickets, None, rank_p
+        pool = np.argsort(-rank_p)[:self.K]
+        balls = pool[combo_positions(self.K, N_DRAW)]
+        return None, balls, rank_p
+
+    def _score_and_select(self, tickets, balls, rank_p, p, k):
+        eps = 1e-6
+        lo = np.clip(rank_p, eps, 1 - eps)
+        logit = np.log(lo) - np.log(1 - lo)
+        if balls is not None:
+            n = balls.shape[0]
+            if n == 0:
+                return []
+            C = np.zeros((n, N_BALLS), dtype=np.int8)
+            C[np.arange(n)[:, None], balls] = 1
+            top = np.argsort(-(C @ logit))[:self.topN]
+            cand = [tuple(sorted(balls[i].tolist())) for i in top]
+        else:
+            if not tickets:
+                return []
+            arr = np.zeros((len(tickets), N_BALLS), dtype=np.int8)
+            for r, t in enumerate(tickets):
+                arr[r, list(t)] = 1
+            top = np.argsort(-(arr @ logit))[:self.topN]
+            cand = [tickets[i] for i in top]
+        scored = sorted(((expected_prize(t, p), t) for t in cand), key=lambda z: -z[0])
+        chosen = []
+        for _, t in scored:
+            if all(len(set(t) & set(c)) <= self.max_overlap for c in chosen):
+                chosen.append(t)
+                if len(chosen) >= k:
+                    break
+        if len(chosen) < k:
+            for _, t in scored:
+                if t not in chosen:
+                    chosen.append(t)
+                if len(chosen) >= k:
+                    break
+        return chosen[:k]
+
+    def build_tickets(self, p, x, m, buckets, k, side):
+        if k <= 0:
+            return []
+        tickets, balls, rank_p = self._candidates(p, x, m, buckets, side)
+        return self._score_and_select(tickets, balls, rank_p, p, k)
+
+    @staticmethod
+    def _buckets_from(pre):
+        buckets = [[] for _ in range(N_BUCKETS)]
+        for b in range(N_BALLS):
+            buckets[int(pre[b])].append(b)
+        return buckets, [len(buckets[i]) for i in range(N_BUCKETS)]
+
+    def generate_predictions(self, pre_test_counts, n_predictions=20):
+        pre = np.clip(np.asarray(pre_test_counts, dtype=int), 0, 4)
+        buckets, x = self._buckets_from(pre)
+        n_in = n_predictions // 2
+        n_miss = n_predictions - n_in
+        scores = self.fit_bt()
+        sup, key_total = self.support_set(x)
+        work = sup[:self.n_quota]
+        tot = sum(pr for _, pr in work) or 1.0
+        work = [(m, pr / tot) for m, pr in work]
+        alloc_in = largest_remainder([pr for _, pr in work], n_in)
+        alloc_miss = largest_remainder([pr for _, pr in work], n_miss)
+        in_t, miss_t = [], []
+        for (m, _), ki, km in zip(work, alloc_in, alloc_miss):
+            p = self.quota_probs(x, m, scores, buckets)
+            in_t += self.build_tickets(p, x, m, buckets, ki, "IN")
+            miss_t += self.build_tickets(p, x, m, buckets, km, "MISS")
+        self.last_diagnostics = {"v4_key": tuple(x), "key_total": key_total,
+                                 "support_size": len(sup), "n_quota_used": len(work),
+                                 "primary_m": work[0][0] if work else None}
+        preds = [sorted(t) for t in in_t] + [sorted(t) for t in miss_t]
+        while len(preds) < n_predictions:
+            preds.append(sorted(np.random.choice(N_BALLS, N_DRAW, replace=False).tolist()))
+        return preds[:n_predictions]
+
+    def update(self, merged_df):
+        if merged_df is None or merged_df.empty:
+            return
+        W = self.state["pair_wins"]
+        for _, row in merged_df.iterrows():
+            pre = np.zeros(N_BALLS, dtype=int)
+            for i in range(1, 5):
+                col = f"pretest_{i}"
+                if col in row:
+                    pre += parse_binary_vector(row[col])
+            pre = np.clip(pre, 0, 4)
+            official = parse_binary_vector(row.get("binary"))
+            if pre.sum() != 48 or official.sum() != N_DRAW:
+                self.skipped_sessions += 1
+                logger.warning("Arm A skipped malformed session (pre=%d, draw=%d)",
+                               int(pre.sum()), int(official.sum()))
+                continue
+            buckets, x = self._buckets_from(pre)
+            x = tuple(x)
+            m_real = tuple(int(sum(official[b] for b in buckets[i])) for i in range(N_BUCKETS))
+            tc = self.state["transition_counts"].setdefault(x, {})
+            tc[m_real] = tc.get(m_real, 0) + 1
+            self.state["key_totals"][x] = self.state["key_totals"].get(x, 0) + 1
+            for i in range(N_BUCKETS):
+                drawn = [b for b in buckets[i] if official[b]]
+                notd = [b for b in buckets[i] if not official[b]]
+                for a in drawn:
+                    for b in notd:
+                        W[a, b] += 1
+            combo = f"{row.get('Drawing Machine', 'Unknown')}_{row.get('Ball Set', '0')}"
+            self.state["combo_sessions"][combo] = self.state["combo_sessions"].get(combo, 0) + 1
+            self.state["sessions_seen"] += 1
+        self._save_state()
+
+    def diagnose(self, pre_test_counts, official_draw):
+        pre = np.clip(np.asarray(pre_test_counts, dtype=int), 0, 4)
+        buckets, x = self._buckets_from(pre)
+        official = np.asarray(official_draw, dtype=int)
+        drawn = set(np.where(official == 1)[0].tolist())
+        m_real = tuple(int(sum(official[b] for b in buckets[i])) for i in range(N_BUCKETS))
+        movers, probs, order, _ = self.layer1_distribution(x)
+        rank = next((r for r, idx in enumerate(order) if movers[idx] == m_real), None)
+        sup, _ = self.support_set(x)
+        scores = self.fit_bt()
+        p = self.quota_probs(x, sup[0][0], scores, buckets)
+        pool_in = set(np.argsort(-p)[:self.K].tolist())
+        pool_miss = set(np.argsort(p)[:self.K].tolist())
+        c_in = len(drawn & pool_in)
+        c_miss = len(drawn & pool_miss)
+        return {"support_size": len(sup), "realized_m_rank": rank,
+                "realized_m_in_support": m_real in [m for m, _ in sup],
+                "in_pool_c": c_in, "miss_pool_c": c_miss,
+                "in_pool_perfect": c_in == N_DRAW, "miss_pool_perfect": c_miss == 0}
+
+    def _diag_pools(self, pre_test_counts, official_draw, a1):
+        pre = np.clip(np.asarray(pre_test_counts, dtype=int), 0, 4)
+        buckets, x = self._buckets_from(pre)
+        official = np.asarray(official_draw, dtype=int)
+        drawn = set(np.where(official == 1)[0].tolist())
+        scores = self.fit_bt()
+        sup, _ = self.support_set(x)
+        out = []
+        for m, pr in sup[:self.n_quota]:
+            p = self.quota_probs(x, m, scores, buckets)
+            if a1:
+                q_miss = [x[i] - m[i] for i in range(N_BUCKETS)]
+                sl_in = self._a1_shortlists(x, m, p, buckets)
+                sl_miss = self._a1_shortlists(x, q_miss, 1 - p, buckets)
+                si = a1_enumeration_stats(sl_in, m, drawn)
+                sm = a1_enumeration_stats(sl_miss, q_miss, drawn)
+            else:
+                ci = len(drawn & set(np.argsort(-p)[:self.K].tolist()))
+                cm = len(drawn & set(np.argsort(p)[:self.K].tolist()))
+                si = pool_enumeration_stats(self.K, ci)
+                sm = pool_enumeration_stats(self.K, cm)
+            out.append({"m": m, "prob": pr, "in": si, "miss": sm})
+        return {"pools": out}
+
+    def enumeration_diagnostic(self, pre_test_counts, official_draw):
+        return self._diag_pools(pre_test_counts, official_draw, a1=False)
+
+    def a1_enumeration_diagnostic(self, pre_test_counts, official_draw):
+        return self._diag_pools(pre_test_counts, official_draw, a1=True)
+
+    def combo_power_report(self, min_sessions=250):
+        return [{"combo": c, "sessions": n, "powered": n >= min_sessions}
+                for c, n in sorted(self.state["combo_sessions"].items(), key=lambda z: -z[1])]
+'''
+
+REWARD = r'''# src/utils/reward_calculator.py
+"""Prize calculation for Texas All or Nothing (supports 10 or 20 tickets)."""
+
+PRIZE_TABLE = {12: 250000, 0: 250000, 11: 500, 1: 500, 10: 50, 2: 50,
+               9: 10, 3: 10, 8: 2, 4: 2}
+
+
+def calculate_detailed_reward(prediction_tickets, true_draw, n_in=None, ticket_price=2):
+    if not isinstance(true_draw, str):
+        true_draw = str(true_draw)
+    try:
+        true_set = set(map(int, true_draw.split()))
+    except (ValueError, AttributeError):
+        true_set = set()
+
+    n_tickets = len(prediction_tickets)
+    if n_in is None:
+        n_in = n_tickets // 2
+
+    breakdown, total_prize, best_match = [], 0, 0
+    for i, ticket in enumerate(prediction_tickets):
+        ttype = "all_match" if i < n_in else "none_match"
+        if not ticket or not isinstance(ticket, str) or not ticket.strip():
+            breakdown.append({"ticket_index": i, "matches": 0, "prize": 0, "ticket_type": "invalid"})
+            continue
+        try:
+            pred_set = set(map(int, ticket.split()))
+        except ValueError:
+            breakdown.append({"ticket_index": i, "matches": 0, "prize": 0, "ticket_type": "invalid"})
+            continue
+        matches = len(pred_set & true_set)
+        prize = PRIZE_TABLE.get(matches, 0)
+        breakdown.append({"ticket_index": i, "matches": matches, "prize": prize, "ticket_type": ttype})
+        total_prize += prize
+        best_match = max(best_match, matches)
+
+    cost = n_tickets * ticket_price
+    return {"total_prize": total_prize, "net_gain": total_prize - cost,
+            "best_match": best_match, "reward_breakdown": breakdown,
+            "prize_categories": {
+                "jackpot_250k": sum(1 for r in breakdown if r["prize"] == 250000),
+                "prize_500": sum(1 for r in breakdown if r["prize"] == 500),
+                "prize_50": sum(1 for r in breakdown if r["prize"] == 50),
+                "prize_10": sum(1 for r in breakdown if r["prize"] == 10),
+                "prize_2": sum(1 for r in breakdown if r["prize"] == 2),
+                "no_prize": sum(1 for r in breakdown if r["prize"] == 0)}}
+
+
+def get_prize_amount(matches):
+    return PRIZE_TABLE.get(matches, 0)
+
+
+def validate_ticket_format(ticket_str):
+    if not isinstance(ticket_str, str) or not ticket_str.strip():
+        return False
+    try:
+        nums = list(map(int, ticket_str.split()))
+    except ValueError:
+        return False
+    return (len(nums) == 12 and all(1 <= n <= 24 for n in nums) and len(set(nums)) == 12)
+'''
+
+RUNNER = r'''# src/monitor_arm_a.py
+"""Arm A runner: 20 tickets/session, causal loop, diagnostics. Writes data/processed/arm_a/."""
+import os
+import sys
+import time
+import argparse
+import logging
+from datetime import datetime
+
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+
+import numpy as np
+import pandas as pd
+
+from src.data.downloader import DataDownloader
+from src.analysis.bucket_transition_learner import BucketTransitionLearner
+from src.utils.reward_calculator import calculate_detailed_reward
+from src.utils.vector_parser import parse_binary_vector
+
+DATA_DIR = "data"
+RAW_DIR = os.path.join(DATA_DIR, "raw")
+PROCESSED_DIR = os.path.join(DATA_DIR, "processed", "arm_a")
+os.makedirs(PROCESSED_DIR, exist_ok=True)
+
+PERIODS = ["morning", "day", "evening", "night"]
+PERIOD_RANK = {p: i for i, p in enumerate(PERIODS)}
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+
+def numbers_to_binary(nums_str):
+    vec = np.zeros(24, dtype=int)
+    vec[np.array(list(map(int, str(nums_str).split()))) - 1] = 1
+    return vec
+
+
+def load_and_merge_all():
+    frames = []
+    for period in PERIODS:
+        win_path = os.path.join(RAW_DIR, f"{period}_win.csv")
+        pre_path = os.path.join(RAW_DIR, f"{period}_pre.csv")
+        if not (os.path.exists(win_path) and os.path.exists(pre_path)):
+            continue
+        try:
+            win_df = pd.read_csv(win_path)
+            pre_df = pd.read_csv(pre_path)
+        except pd.errors.EmptyDataError:
+            continue
+        if win_df.empty or pre_df.empty:
+            continue
+        win_df["binary"] = win_df["Winning Numbers"].apply(numbers_to_binary)
+        pre_df["binary"] = pre_df["Pre-Test Numbers"].apply(numbers_to_binary)
+        counts = pre_df["Draw Date"].value_counts()
+        valid = counts[counts == 4].index
+        win_df = win_df[win_df["Draw Date"].isin(valid)]
+        pre_df = pre_df[pre_df["Draw Date"].isin(valid)]
+        if win_df.empty or pre_df.empty:
+            continue
+        try:
+            pivot = pre_df.pivot(index="Draw Date", columns="Pre-Test #", values="binary").reset_index()
+            pivot.columns = ["Draw Date"] + [f"pretest_{int(c)}" for c in pivot.columns[1:]]
+        except Exception as e:
+            logging.warning("pivot failed for %s: %s", period, e)
+            continue
+        merged = pd.merge(
+            win_df[["Draw Date", "binary", "Winning Numbers", "Drawing Machine", "Ball Set"]],
+            pivot, on="Draw Date", how="inner")
+        if not merged.empty:
+            merged["Period"] = period.capitalize()
+            frames.append(merged)
+    if not frames:
+        return pd.DataFrame()
+    df = pd.concat(frames, ignore_index=True)
+    df["_rank"] = df["Period"].str.lower().map(PERIOD_RANK).fillna(9)
+    return df.sort_values(["Draw Date", "_rank"]).drop(columns=["_rank"])
+
+
+def session_key(date, period, machine, ball_set):
+    return f"{date}|{period}|{machine}|{ball_set}"
+
+
+def append_csv(path, df):
+    if df.empty:
+        return
+    if os.path.exists(path):
+        df.to_csv(path, mode="a", header=False, index=False)
+    else:
+        df.to_csv(path, index=False)
+
+
+def process(learner, args):
+    merged = load_and_merge_all()
+    if merged.empty:
+        logging.info("no sessions available")
+        return 0
+    pred_path = os.path.join(PROCESSED_DIR, "predictions.csv")
+    done = set()
+    if os.path.exists(pred_path):
+        try:
+            old = pd.read_csv(pred_path)
+            if not old.empty and "session_key" in old.columns:
+                done = set(old["session_key"].astype(str))
+        except Exception as e:
+            logging.error("cannot read predictions.csv: %s", e)
+    merged["session_key"] = [
+        session_key(r["Draw Date"], r["Period"], r["Drawing Machine"], r["Ball Set"])
+        for _, r in merged.iterrows()]
+    new = merged[~merged["session_key"].isin(done)].copy()
+    if new.empty:
+        logging.info("no new sessions")
+        return 0
+    logging.info("processing %d new session(s)", len(new))
+
+    preds, perfs, diags = [], [], []
+    for _, row in new.iterrows():
+        pre = np.sum([parse_binary_vector(row.get(f"pretest_{i}")) for i in range(1, 5)], axis=0).astype(int)
+        official = parse_binary_vector(row["binary"])
+        true_draw = row["Winning Numbers"]
+
+        combos = learner.generate_predictions(pre, n_predictions=20)
+        tickets = [" ".join(str(b + 1) for b in c) for c in combos]
+        reward = calculate_detailed_reward(tickets, true_draw, n_in=10, ticket_price=2)
+
+        d = learner.diagnose(pre, official)
+        if learner.mode == "A1":
+            enum = learner.a1_enumeration_diagnostic(pre, official)
+        else:
+            enum = learner.enumeration_diagnostic(pre, official)
+        primary = enum["pools"][0]
+
+        rec = {"draw_date": row["Draw Date"], "period": row["Period"],
+               "machine": str(row["Drawing Machine"]), "ball_set": str(row["Ball Set"]),
+               "true_draw": true_draw, "total_prize": reward["total_prize"],
+               "net_gain": reward["net_gain"], "best_match": reward["best_match"],
+               "session_key": row["session_key"]}
+        for k, v in reward["prize_categories"].items():
+            rec[f"{k}_count"] = v
+        for i in range(20):
+            rb = reward["reward_breakdown"][i]
+            rec[f"ticket_{i+1}"] = tickets[i]
+            rec[f"ticket_{i+1}_matches"] = rb["matches"]
+            rec[f"ticket_{i+1}_prize"] = rb["prize"]
+            rec[f"ticket_{i+1}_type"] = rb["ticket_type"]
+        preds.append(rec)
+        perfs.append({"draw_date": row["Draw Date"], "period": row["Period"],
+                      "total_prize": reward["total_prize"], "net_gain": reward["net_gain"],
+                      "best_match": reward["best_match"]})
+        diags.append({"draw_date": row["Draw Date"], "period": row["Period"],
+                      "machine": str(row["Drawing Machine"]), "ball_set": str(row["Ball Set"]),
+                      "v4_key": str(learner.last_diagnostics.get("v4_key")),
+                      "key_total": learner.last_diagnostics.get("key_total"),
+                      "support_size": d["support_size"], "realized_m_rank": d["realized_m_rank"],
+                      "realized_m_in_support": d["realized_m_in_support"],
+                      "in_pool_c": d["in_pool_c"], "miss_pool_c": d["miss_pool_c"],
+                      "in_pool_perfect": d["in_pool_perfect"], "miss_pool_perfect": d["miss_pool_perfect"],
+                      "enum_mode": learner.mode,
+                      "in_enum_n": primary["in"]["n_tickets"],
+                      "in_enum_total": primary["in"]["total_prize"],
+                      "in_enum_avg": primary["in"]["avg_prize"],
+                      "in_enum_oracle": primary["in"]["oracle_prize"],
+                      "miss_enum_n": primary["miss"]["n_tickets"],
+                      "miss_enum_total": primary["miss"]["total_prize"],
+                      "miss_enum_avg": primary["miss"]["avg_prize"],
+                      "miss_enum_oracle": primary["miss"]["oracle_prize"]})
+
+        learner.update(pd.DataFrame([row]))
+
+    append_csv(pred_path, pd.DataFrame(preds))
+    append_csv(os.path.join(PROCESSED_DIR, "performance.csv"), pd.DataFrame(perfs))
+    append_csv(os.path.join(PROCESSED_DIR, "diagnostics.csv"), pd.DataFrame(diags))
+    net = sum(r["net_gain"] for r in preds)
+    logging.info("done: %d sessions, batch net $%s, skipped %d",
+                 len(preds), f"{net:,.2f}", learner.skipped_sessions)
+    return len(preds)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true", help="single pass then exit (backtest)")
+    ap.add_argument("--interval", type=int, default=3600)
+    ap.add_argument("--no-download", action="store_true")
+    ap.add_argument("--K", type=int, default=19)
+    ap.add_argument("--n-quota", type=int, default=3)
+    ap.add_argument("--mode", choices=["A1", "A2"], default="A2")
+    ap.add_argument("--topN", type=int, default=300)
+    ap.add_argument("--max-overlap", type=int, default=10)
+    args = ap.parse_args()
+
+    learner = BucketTransitionLearner(
+        save_path=os.path.join(PROCESSED_DIR, "arm_a_state.pkl"),
+        K=args.K, n_quota=args.n_quota, enumeration_mode=args.mode,
+        topN_rescore=args.topN, max_overlap=args.max_overlap)
+    downloader = DataDownloader(data_dir=DATA_DIR)
+    logging.info("Arm A runner: K=%d n_quota=%d mode=%s", args.K, args.n_quota, args.mode)
+
+    while True:
+        try:
+            if not args.no_download:
+                downloader.update_datasets()
+            process(learner, args)
+            if args.once:
+                for r in learner.combo_power_report()[:10]:
+                    logging.info("power: %s", r)
+                break
+            time.sleep(args.interval)
+        except KeyboardInterrupt:
+            logging.info("stopped by user")
+            break
+        except Exception as e:
+            logging.error("loop error: %s", e)
+            if args.once:
+                raise
+            time.sleep(300)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+FILES = {
+    "src/analysis/bucket_transition_learner.py": LEARNER,
+    "src/utils/reward_calculator.py": REWARD,
+    "src/monitor_arm_a.py": RUNNER,
+}
+INITS = ["src/__init__.py", "src/analysis/__init__.py", "src/utils/__init__.py", "src/data/__init__.py"]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=".")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+    root = Path(args.root).resolve()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+
+    for rel, content in FILES.items():
+        p = root / rel
+        action = "create"
+        if p.exists():
+            if p.read_text(encoding="utf-8") == content:
+                print(f"  = {rel} (unchanged)")
+                continue
+            action = "replace+backup"
+            if not args.dry_run:
+                shutil.copy2(p, p.with_suffix(p.suffix + f".bak-{stamp}"))
+        print(f"  + {rel} ({action})")
+        if not args.dry_run:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+
+    for rel in INITS:
+        p = root / rel
+        if not p.exists():
+            print(f"  + {rel} (empty init)")
+            if not args.dry_run:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+
+    if not args.dry_run:
+        (root / "data" / "processed" / "arm_a").mkdir(parents=True, exist_ok=True)
+
+    print("\nDone." if not args.dry_run else "\nDry run only.")
+    print("Next:")
+    print("  python -m src.monitor_arm_a --once --no-download --mode A1 --K 18 --n-quota 2")
+    print("  python -m src.monitor_arm_a --once --no-download --mode A2 --K 19 --n-quota 3")
+
+
+if __name__ == "__main__":
+    main()

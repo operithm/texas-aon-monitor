@@ -2,7 +2,6 @@
 import os
 from dataclasses import dataclass
 
-
 @dataclass
 class AlertConfig:
     """Configuration for alerting system."""

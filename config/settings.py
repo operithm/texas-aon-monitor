@@ -4,8 +4,9 @@ from pathlib import Path
 
 # Paths
 PROJECT_ROOT = Path(__file__).parent.parent
-DATA_DIR = PROJECT_ROOT / "data"
+DATA_DIR = PROJECT_ROOT / "data/raw"
 DATA_DIR.mkdir(exist_ok=True)
+print(DATA_DIR)
 
 # AWS
 AWS_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID")
